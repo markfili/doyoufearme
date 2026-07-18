@@ -31,9 +31,17 @@ followed by an inline capture loop:
 - `calculate_tempo(audio_data, sr)` — BPM via `librosa.beat.beat_track`.
 - `calculate_spectral_centroid(audio_data, sr)` — spectral centroid via
   `librosa.feature.spectral_centroid`; zero-pads the chunk up to a multiple of
-  `n_fft` (2048) before analysis.
+  `n_fft` (2048) before analysis, then reduces the per-frame centroids to a
+  single scalar (mean).
 - `interpret_results(...)` — maps each feature to a color and builds the
   colored status line printed each iteration.
+
+Volume, pitch, and spectral centroid are instantaneous per-chunk features.
+Tempo is different: a single 1024-sample chunk (~23 ms) is far too short to
+estimate BPM, so the loop keeps a rolling buffer (`tempo_buffer`, a
+`collections.deque` holding `TEMPO_BUFFER_SECONDS` of audio) and recomputes
+tempo from that buffer only once per second (`TEMPO_UPDATE_EVERY_CHUNKS`),
+reusing the last value in between.
 
 Audio capture uses PyAudio: mono, 32-bit float, 44.1 kHz, 1024-sample chunks.
 The main loop reads a chunk with `exception_on_overflow=False`, converts it to a
@@ -77,22 +85,25 @@ install:
 - **Pinned dependencies.** Versions in `requirements.txt` are exact pins. When
   adding a dependency, pin it the same way and add the corresponding native
   library note above if it needs one.
-- **Audio parameters are module-level constants** (`FORMAT`, `CHANNELS`,
-  `RATE`, `CHUNK`). Change capture behavior there rather than hardcoding values
-  inside the loop.
+- **Audio parameters and thresholds are module-level constants** (`FORMAT`,
+  `CHANNELS`, `RATE`, `CHUNK`, the `TEMPO_*` buffer settings, and the
+  `*_THRESHOLD` interpretation cutoffs). Change capture and interpretation
+  behavior there rather than hardcoding values inside the loop or
+  `interpret_results`.
 - **Overflow is tolerated, not fatal** — `stream.read(..., exception_on_overflow=False)`
   is intentional so a dropped buffer doesn't crash the loop. Preserve this.
 
 ## Known rough edges
 
-The script is exploratory ("wip" in the history), so a few things are known to
-be imperfect — be aware before assuming they're intentional:
+The script is exploratory ("wip" in the history), so be aware of these before
+assuming behavior is fully tuned:
 
-- `spectral_centroid.any() > 2000` in `interpret_results` compares a boolean to
-  a number; it does not do what the name suggests. Fix only if asked.
-- `tempo` from `beat_track` on a single 1024-sample chunk is not a meaningful
-  BPM estimate at this window size, but the code accepts it as-is.
-- `matplotlib` and `librosa.display` are imported but not currently used.
+- The interpretation thresholds (`VOLUME_THRESHOLD`, `PITCH_THRESHOLD`,
+  `TEMPO_THRESHOLD`, `CENTROID_THRESHOLD`) are rough guesses, not calibrated
+  values — expect to tune them for a given voice/environment.
+- Running librosa STFT/beat-tracking on every chunk is CPU-heavy; overflows are
+  deliberately swallowed (`exception_on_overflow=False`) rather than resolved,
+  so the print rate can lag the audio on slower machines.
 
 When fixing bugs here, change behavior only where the task asks — this is a
 personal experiment, not production code, so avoid sweeping rewrites.
