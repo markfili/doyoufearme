@@ -28,18 +28,24 @@ relying on fixed thresholds.
 
 ## Running it
 
-Needs a working microphone and native audio libraries (see below); it can't run
-in a headless CI environment.
-
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-python filings.py
+python filings.py                  # live microphone
+python filings.py --file clip.wav  # analyze an audio file instead of the mic
 ```
 
 Speak normally during the short calibration, then watch the live readout. Stop
 with Ctrl+C.
+
+Live mode needs a working microphone and native audio libraries (see below).
+**`--file` mode** reads audio from a file instead, so you can try the tool (or
+test it) without a microphone — and without PyAudio installed, since that import
+is only needed for the mic.
+
+The headline arousal score is exponentially smoothed (`SMOOTHING_ALPHA`) so the
+label and bar respond to sustained changes instead of flickering on every chunk.
 
 ### System dependencies
 

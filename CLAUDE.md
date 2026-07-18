@@ -47,11 +47,18 @@ that is scored relative to that baseline:
 - `fuse_arousal(z_volume, z_pitch, z_centroid)` — averages the available
   feature z-scores into one arousal score (louder/higher/brighter ⇒ higher).
   Pitch is `None` on unvoiced chunks and dropped from the average.
+- `score_arousal(...)` — runs the z-scores + fusion for one chunk and returns
+  `(arousal, z_volume, z_pitch, z_centroid)`. It's kept separate from rendering
+  so the caller can smooth `arousal` over time before classifying it.
+- `ema(prev, new, alpha)` — exponential moving average. The run loop smooths the
+  headline `arousal` with `SMOOTHING_ALPHA` so the label/bar don't flicker
+  chunk-to-chunk; the per-feature markers stay instantaneous.
 - `classify_arousal(arousal)` → `calm` / `tense` / `agitated` (`TENSE_Z`,
   `AGITATED_Z`), with a color.
 - `render_bar` / `feature_marker` — the `[████░░░░]` bar and the per-feature
   `+/-/·` markers.
-- `interpret_stress(...)` — assembles the colored one-line stress readout.
+- `render_stress(...)` — assembles the colored one-line stress readout from a
+  (smoothed) arousal score plus the per-feature z-scores.
 
 Volume, pitch, and spectral centroid are instantaneous per-chunk features and
 drive the stress score. Tempo is different: a single 1024-sample chunk (~23 ms)
@@ -62,25 +69,32 @@ and recomputes tempo from that buffer only once per second
 as a secondary raw BPM readout, **not** folded into the calibrated score (a
 per-chunk BPM has no distribution to z-score against).
 
-Audio capture uses PyAudio: mono, 32-bit float, 44.1 kHz, 1024-sample chunks.
-`main` reads a chunk with `exception_on_overflow=False`, converts it to a NumPy
-`float32` array, runs the feature functions, and prints the result. The loop is
-wrapped in `try/except KeyboardInterrupt/finally` so the stream and PyAudio are
-always closed cleanly on exit.
+Audio arrives as an iterator of `float32` chunks from one of two sources:
+`mic_chunks(stream)` (live PyAudio: mono, 32-bit float, 44.1 kHz, 1024-sample
+chunks, read with `exception_on_overflow=False`) or `file_chunks(path)`
+(`librosa.load` of an audio file, resampled to `RATE`, mono, full chunks only).
+`collect_baseline` and the `run` loop both just pull from that iterator, so the
+two modes share all analysis code. `main` parses `--file` and picks the source;
+PyAudio is imported lazily in `open_mic` so **file mode runs without PyAudio /
+PortAudio installed**. The `run` loop is wrapped in
+`try/except KeyboardInterrupt/finally` so the mic stream is always closed
+cleanly on exit.
 
 ## Running it
 
-This requires a working microphone and system audio libraries; it cannot run
-meaningfully in a headless CI environment.
+Live (microphone) mode requires a working mic and system audio libraries; it
+cannot run meaningfully in a headless CI environment.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-python filings.py
+python filings.py                 # live microphone
+python filings.py --file clip.wav # analyze an audio file (no mic / PyAudio needed)
 ```
 
-Stop it with Ctrl+C.
+Stop it with Ctrl+C. `--file` mode is the way to exercise the analysis pipeline
+without a microphone (it still needs `librosa`/`aubio`, just not PyAudio).
 
 ### System dependencies
 
@@ -105,11 +119,13 @@ install:
   adding a dependency, pin it the same way and add the corresponding native
   library note above if it needs one.
 - **Audio, calibration, and scoring settings are module-level constants**
-  (`FORMAT`, `CHANNELS`, `RATE`, `CHUNK`, the `TEMPO_*` buffer settings, the
-  `CALIBRATION_*` / `BASELINE_REL_FLOOR` calibration settings, and the arousal/
-  bar cutoffs `TENSE_Z`, `AGITATED_Z`, `FEATURE_ELEVATED_Z`, `BAR_*`). Change
-  capture and interpretation behavior there rather than hardcoding values inside
-  the loop or the interpretation helpers.
+  (`CHANNELS`, `RATE`, `CHUNK`, the `TEMPO_*` buffer settings, the
+  `CALIBRATION_*` / `BASELINE_REL_FLOOR` calibration settings, `SMOOTHING_ALPHA`,
+  and the arousal/bar cutoffs `TENSE_Z`, `AGITATED_Z`, `FEATURE_ELEVATED_Z`,
+  `BAR_*`). Change capture and interpretation behavior there rather than
+  hardcoding values inside the loop or the interpretation helpers. (The PyAudio
+  sample format lives in `open_mic`, not a module constant, so file mode doesn't
+  need PyAudio importable.)
 - **Overflow is tolerated, not fatal** — `stream.read(..., exception_on_overflow=False)`
   is intentional so a dropped buffer doesn't crash the loop. Preserve this.
 

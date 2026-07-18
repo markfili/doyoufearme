@@ -1,14 +1,14 @@
+import argparse
 import collections
 
-import pyaudio
 import numpy as np
 import librosa
 import aubio
 from termcolor import colored  # Install the 'termcolor' library for colored text
 
 
-# Audio parameters
-FORMAT = pyaudio.paFloat32
+# Audio parameters. (The sample FORMAT is a PyAudio constant and is chosen where
+# the mic stream is opened, so file mode can run without PyAudio installed.)
 CHANNELS = 1
 RATE = 44100
 CHUNK = 1024
@@ -38,6 +38,11 @@ TENSE_Z = 0.6
 AGITATED_Z = 1.5
 # Per-feature elevation marker cutoff (how far from baseline counts as "up").
 FEATURE_ELEVATED_Z = 0.6
+
+# Exponential-moving-average smoothing for the headline arousal score, so the
+# label/bar don't flicker chunk-to-chunk. Smaller alpha = smoother but laggier;
+# 1.0 disables smoothing (each chunk stands alone).
+SMOOTHING_ALPHA = 0.3
 
 # Stress bar rendering: map an arousal z-score in [BAR_MIN, BAR_MAX] to a bar.
 BAR_WIDTH = 12
@@ -94,6 +99,10 @@ def zscore(value, mean, std):
         return 0.0
     return (value - mean) / spread
 
+def ema(prev, new, alpha):
+    """Exponential moving average. `prev is None` means `new` is the first sample."""
+    return new if prev is None else alpha * new + (1.0 - alpha) * prev
+
 def fuse_arousal(z_volume, z_pitch, z_centroid):
     """Combine the calibrated features into a single arousal score.
 
@@ -106,6 +115,24 @@ def fuse_arousal(z_volume, z_pitch, z_centroid):
     if z_pitch is not None:
         terms.append(z_pitch)
     return sum(terms) / len(terms)
+
+def score_arousal(volume, pitch, centroid, baseline):
+    """Return (arousal, z_volume, z_pitch, z_centroid) for a single chunk.
+
+    Kept separate from rendering so the caller can smooth `arousal` over time
+    before classifying it. `z_pitch` is None when the chunk is unvoiced.
+    """
+    v_mean, v_std = baseline["volume"]
+    p_mean, p_std = baseline["pitch"]
+    c_mean, c_std = baseline["centroid"]
+
+    z_volume = zscore(volume, v_mean, v_std)
+    z_centroid = zscore(centroid, c_mean, c_std)
+    # Only score pitch when this chunk is voiced and we have a pitch baseline.
+    z_pitch = zscore(pitch, p_mean, p_std) if pitch > 0 and p_mean > 0 else None
+
+    arousal = fuse_arousal(z_volume, z_pitch, z_centroid)
+    return arousal, z_volume, z_pitch, z_centroid
 
 def classify_arousal(arousal):
     """Map a fused arousal z-score to a (label, color) pair."""
@@ -130,18 +157,12 @@ def feature_marker(z):
         return colored("-", "blue")
     return colored("·", "grey")
 
-def interpret_stress(volume, pitch, centroid, baseline):
-    """Build the colored one-line stress readout for a single chunk."""
-    v_mean, v_std = baseline["volume"]
-    p_mean, p_std = baseline["pitch"]
-    c_mean, c_std = baseline["centroid"]
+def render_stress(arousal, z_volume, z_pitch, z_centroid):
+    """Build the colored one-line stress readout from a (smoothed) arousal score.
 
-    z_volume = zscore(volume, v_mean, v_std)
-    z_centroid = zscore(centroid, c_mean, c_std)
-    # Only score pitch when this chunk is voiced and we have a pitch baseline.
-    z_pitch = zscore(pitch, p_mean, p_std) if pitch > 0 and p_mean > 0 else None
-
-    arousal = fuse_arousal(z_volume, z_pitch, z_centroid)
+    The headline `arousal` is expected to be time-smoothed by the caller, while
+    the per-feature markers reflect the instantaneous chunk.
+    """
     label, color = classify_arousal(arousal)
 
     fraction = (arousal - BAR_MIN) / (BAR_MAX - BAR_MIN)
@@ -155,15 +176,53 @@ def interpret_stress(volume, pitch, centroid, baseline):
             f"{colored(label.ljust(8), color)}  {markers}")
 
 
-# --- Audio I/O -------------------------------------------------------------
+# --- Audio sources ---------------------------------------------------------
 
 def read_chunk(stream):
     """Read one CHUNK of mono float32 audio, tolerating input overflows."""
     raw = stream.read(CHUNK, exception_on_overflow=False)
     return np.frombuffer(raw, dtype=np.float32)
 
-def collect_baseline(stream, tempo_buffer):
-    """Listen for CALIBRATION_SECONDS and record per-feature mean/std.
+def mic_chunks(stream):
+    """Yield fixed-size chunks from a live PyAudio stream, forever."""
+    while True:
+        yield read_chunk(stream)
+
+def file_chunks(path):
+    """Yield fixed-size chunks from an audio file (resampled to RATE, mono).
+
+    This lets the tool run and be tested without a microphone. Only full CHUNK
+    frames are yielded; a trailing partial frame is dropped so downstream
+    feature functions (notably aubio, which wants an exact hop size) are happy.
+    """
+    audio, _ = librosa.load(path, sr=RATE, mono=True)
+    audio = audio.astype(np.float32, copy=False)
+    for start in range(0, len(audio) - CHUNK + 1, CHUNK):
+        yield np.ascontiguousarray(audio[start:start + CHUNK])
+
+def open_mic():
+    """Open the default input device and return (pyaudio, stream, close)."""
+    import pyaudio  # imported lazily so file mode works without PyAudio/PortAudio
+
+    p = pyaudio.PyAudio()
+    stream = p.open(format=pyaudio.paFloat32,
+                    channels=CHANNELS,
+                    rate=RATE,
+                    input=True,
+                    frames_per_buffer=CHUNK)
+
+    def close():
+        stream.stop_stream()
+        stream.close()
+        p.terminate()
+
+    return stream, close
+
+
+# --- Runtime ---------------------------------------------------------------
+
+def collect_baseline(chunks, tempo_buffer):
+    """Consume up to CALIBRATION_CHUNKS and record per-feature mean/std.
 
     Pitch is collected only from voiced frames (aubio reports 0 MIDI for
     silence/unvoiced), so the pitch baseline reflects actual speech.
@@ -171,13 +230,19 @@ def collect_baseline(stream, tempo_buffer):
     print(f"Calibrating for {CALIBRATION_SECONDS}s — speak normally…")
     volumes, pitches, centroids = [], [], []
     for _ in range(CALIBRATION_CHUNKS):
-        audio = read_chunk(stream)
+        try:
+            audio = next(chunks)
+        except StopIteration:
+            break  # short file: calibrate on whatever we got
         tempo_buffer.extend(audio)
         volumes.append(calculate_volume(audio))
         pitch = calculate_pitch(audio)
         if pitch > 0:
             pitches.append(pitch)
         centroids.append(calculate_spectral_centroid(audio, RATE))
+
+    if not volumes:
+        raise SystemExit("No audio captured during calibration — nothing to analyze.")
 
     baseline = {
         "volume": (float(np.mean(volumes)), float(np.std(volumes))),
@@ -188,28 +253,17 @@ def collect_baseline(stream, tempo_buffer):
     return baseline
 
 
-def main():
-    # Initialize PyAudio
-    p = pyaudio.PyAudio()
-
-    # Open stream
-    stream = p.open(format=FORMAT,
-                    channels=CHANNELS,
-                    rate=RATE,
-                    input=True,
-                    frames_per_buffer=CHUNK)
-
-    # Rolling buffer of recent samples, used only for the tempo estimate.
+def run(chunks, close=None):
+    """Calibrate, then stream a smoothed stress readout for each chunk."""
     tempo_buffer = collections.deque(maxlen=TEMPO_BUFFER_SAMPLES)
     tempo = 0.0
     chunk_count = 0
+    arousal_ema = None
 
     try:
-        baseline = collect_baseline(stream, tempo_buffer)
+        baseline = collect_baseline(chunks, tempo_buffer)
 
-        while True:
-            audio_data = read_chunk(stream)
-
+        for audio_data in chunks:
             # Keep the rolling buffer fed for tempo estimation.
             tempo_buffer.extend(audio_data)
 
@@ -226,17 +280,37 @@ def main():
             if chunk_count % TEMPO_UPDATE_EVERY_CHUNKS == 0 and len(tempo_buffer) >= RATE:
                 tempo = calculate_tempo(np.array(tempo_buffer, dtype=np.float32), RATE)
 
-            line = interpret_stress(volume, pitch, centroid, baseline)
+            arousal, z_volume, z_pitch, z_centroid = score_arousal(
+                volume, pitch, centroid, baseline)
+            # Smooth the headline score so the label/bar don't jitter per chunk.
+            arousal_ema = ema(arousal_ema, arousal, SMOOTHING_ALPHA)
+
+            line = render_stress(arousal_ema, z_volume, z_pitch, z_centroid)
             print(f"{line}  |  ~{tempo:5.1f} BPM")
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
 
     finally:
-        # Close the stream
-        stream.stop_stream()
-        stream.close()
-        p.terminate()
+        if close is not None:
+            close()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Real-time (or from-file) calibrated vocal-stress meter.")
+    parser.add_argument(
+        "--file",
+        metavar="PATH",
+        help="analyze an audio file instead of the live microphone "
+             "(useful for testing without a mic)")
+    args = parser.parse_args()
+
+    if args.file:
+        run(file_chunks(args.file))
+    else:
+        stream, close = open_mic()
+        run(mic_chunks(stream), close=close)
 
 
 if __name__ == "__main__":
